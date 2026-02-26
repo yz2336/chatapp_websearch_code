@@ -1,9 +1,11 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { CSV_TOOL_DECLARATIONS } from './csvTools';
+import { JSON_TOOL_DECLARATIONS } from './jsonTools';
 
 const genAI = new GoogleGenerativeAI(process.env.REACT_APP_GEMINI_API_KEY || '');
 
-const MODEL = 'gemini-2.0-flash';
+// Model: must match a model from your API key (e.g. gemini-2.5-flash, gemini-2.0-flash). Set REACT_APP_GEMINI_MODEL in .env to override.
+const MODEL = process.env.REACT_APP_GEMINI_MODEL || 'gemini-2.5-flash';
 
 const SEARCH_TOOL = { googleSearch: {} };
 const CODE_EXEC_TOOL = { codeExecution: {} };
@@ -179,6 +181,91 @@ export const chatWithCsvTools = async (history, newMessage, csvHeaders, executeF
     toolCalls.push({ name, args, result: toolResult });
 
     // Capture chart payloads so the UI can render them
+    if (toolResult?._chartType) {
+      charts.push(toolResult);
+    }
+
+    response = (
+      await chat.sendMessage([
+        { functionResponse: { name, response: { result: toolResult } } },
+      ])
+    ).response;
+  }
+
+  return { text: response.text(), charts, toolCalls };
+};
+
+// ── Function-calling chat for YouTube channel JSON tools ─────────────────────
+// Similar to CSV tools, but works on a pre-loaded channel JSON object and
+// supports tools:
+//   - generateImage
+//   - plot_metric_vs_time
+//   - play_video
+//   - compute_stats_json
+//
+// executeFn(toolName, args) should synchronously return a plain JS object.
+//
+// imageParts (optional) are any anchor images attached to the user message,
+// which tools like generateImage can use.
+
+export const chatWithJsonTools = async (
+  history,
+  newMessage,
+  channelSummary,
+  executeFn,
+  imageParts = []
+) => {
+  const systemInstruction = await loadSystemPrompt();
+  const model = genAI.getGenerativeModel({
+    model: MODEL,
+    tools: [{ functionDeclarations: JSON_TOOL_DECLARATIONS }],
+  });
+
+  const baseHistory = history.map((m) => ({
+    role: m.role === 'user' ? 'user' : 'model',
+    parts: [{ text: m.content || '' }],
+  }));
+
+  const chatHistory = systemInstruction
+    ? [
+        {
+          role: 'user',
+          parts: [{ text: `Follow these instructions in every response:\n\n${systemInstruction}` }],
+        },
+        { role: 'model', parts: [{ text: "Got it! I'll follow those instructions." }] },
+        ...baseHistory,
+      ]
+    : baseHistory;
+
+  const chat = model.startChat({ history: chatHistory });
+
+  const parts = [
+    {
+      text: channelSummary
+        ? `${channelSummary}\n\n${newMessage}`
+        : newMessage,
+    },
+    ...imageParts.map((img) => ({
+      inlineData: { mimeType: img.mimeType || 'image/png', data: img.data },
+    })),
+  ];
+
+  let response = (await chat.sendMessage(parts)).response;
+
+  const charts = [];
+  const toolCalls = [];
+
+  for (let round = 0; round < 5; round++) {
+    const msgParts = response.candidates?.[0]?.content?.parts || [];
+    const funcCall = msgParts.find((p) => p.functionCall);
+    if (!funcCall) break;
+
+    const { name, args } = funcCall.functionCall;
+    console.log('[JSON Tool]', name, args);
+    const toolResult = executeFn(name, args);
+    console.log('[JSON Tool result]', toolResult);
+
+    toolCalls.push({ name, args, result: toolResult });
     if (toolResult?._chartType) {
       charts.push(toolResult);
     }

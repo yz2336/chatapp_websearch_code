@@ -3,6 +3,8 @@ const express = require('express');
 const { MongoClient, ObjectId } = require('mongodb');
 const bcrypt = require('bcryptjs');
 const cors = require('cors');
+const { google } = require('googleapis');
+const { YoutubeTranscript } = require('youtube-transcript');
 
 const app = express();
 app.use(cors());
@@ -13,10 +15,25 @@ const DB = 'chatapp';
 
 let db;
 
+function requireDb(req, res, next) {
+  if (!db) {
+    return res.status(503).json({ error: 'Database not connected. Set REACT_APP_MONGODB_URI or MONGODB_URI in .env (see .env.example).' });
+  }
+  next();
+}
+
 async function connect() {
-  const client = await MongoClient.connect(URI);
-  db = client.db(DB);
-  console.log('MongoDB connected');
+  if (!URI || typeof URI !== 'string' || !URI.startsWith('mongodb')) {
+    console.warn('MongoDB URI missing or invalid. API will return 503 until you set REACT_APP_MONGODB_URI or MONGODB_URI in .env');
+    return;
+  }
+  try {
+    const client = await MongoClient.connect(URI);
+    db = client.db(DB);
+    console.log('MongoDB connected');
+  } catch (err) {
+    console.error('MongoDB connection failed:', err.message);
+  }
 }
 
 app.get('/', (req, res) => {
@@ -25,7 +42,7 @@ app.get('/', (req, res) => {
       <body style="font-family:sans-serif;padding:2rem;background:#00356b;color:white;min-height:100vh;display:flex;align-items:center;justify-content:center;margin:0">
         <div style="text-align:center">
           <h1>Chat API Server</h1>
-          <p>Backend is running. Use the React app at <a href="http://localhost:3000" style="color:#ffd700">localhost:3000</a></p>
+          <p>Backend is running. Use the React app at <a href="http://localhost:3002" style="color:#ffd700">localhost:3002</a></p>
           <p><a href="/api/status" style="color:#ffd700">Check DB status</a></p>
         </div>
       </body>
@@ -33,7 +50,7 @@ app.get('/', (req, res) => {
   `);
 });
 
-app.get('/api/status', async (req, res) => {
+app.get('/api/status', requireDb, async (req, res) => {
   try {
     const usersCount = await db.collection('users').countDocuments();
     const sessionsCount = await db.collection('sessions').countDocuments();
@@ -45,9 +62,9 @@ app.get('/api/status', async (req, res) => {
 
 // ── Users ────────────────────────────────────────────────────────────────────
 
-app.post('/api/users', async (req, res) => {
+app.post('/api/users', requireDb, async (req, res) => {
   try {
-    const { username, password, email } = req.body;
+    const { username, password, email, firstName, lastName } = req.body;
     if (!username || !password)
       return res.status(400).json({ error: 'Username and password required' });
     const name = String(username).trim().toLowerCase();
@@ -58,6 +75,8 @@ app.post('/api/users', async (req, res) => {
       username: name,
       password: hashed,
       email: email ? String(email).trim().toLowerCase() : null,
+      firstName: firstName ? String(firstName).trim() : null,
+      lastName: lastName ? String(lastName).trim() : null,
       createdAt: new Date().toISOString(),
     });
     res.json({ ok: true });
@@ -66,7 +85,7 @@ app.post('/api/users', async (req, res) => {
   }
 });
 
-app.post('/api/users/login', async (req, res) => {
+app.post('/api/users/login', requireDb, async (req, res) => {
   try {
     const { username, password } = req.body;
     if (!username || !password)
@@ -76,15 +95,176 @@ app.post('/api/users/login', async (req, res) => {
     if (!user) return res.status(401).json({ error: 'User not found' });
     const ok = await bcrypt.compare(password, user.password);
     if (!ok) return res.status(401).json({ error: 'Invalid password' });
-    res.json({ ok: true, username: name });
+    res.json({
+      ok: true,
+      username: name,
+      firstName: user.firstName || null,
+      lastName: user.lastName || null,
+      email: user.email || null,
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
+// ── YouTube channel download ─────────────────────────────────────────────────
+
+app.post('/api/youtube/channel', async (req, res) => {
+  try {
+    const { channelUrl, maxVideos } = req.body || {};
+    const apiKey = process.env.YOUTUBE_API_KEY;
+    if (!apiKey) {
+      return res
+        .status(503)
+        .json({ error: 'YOUTUBE_API_KEY not set in environment. See .env.example.' });
+    }
+    if (!channelUrl || typeof channelUrl !== 'string') {
+      return res.status(400).json({ error: 'channelUrl is required' });
+    }
+    const limit =
+      typeof maxVideos === 'number'
+        ? Math.max(1, Math.min(100, Math.floor(maxVideos)))
+        : 10;
+
+    const youtube = google.youtube({ version: 'v3', auth: apiKey });
+
+    // Extract handle (e.g. "@veritasium") from common channel URL formats
+    const handleMatch = channelUrl.match(/@[^/]+/);
+    if (!handleMatch) {
+      return res.status(400).json({
+        error:
+          'Unable to parse channel handle from URL. Use a URL like https://www.youtube.com/@channelhandle',
+      });
+    }
+    const handle = handleMatch[0];
+
+    // Look up channel and uploads playlist
+    const channelResp = await youtube.channels.list({
+      part: ['id', 'snippet', 'contentDetails'],
+      forHandle: handle,
+      maxResults: 1,
+    });
+    const channel = channelResp.data.items?.[0];
+    if (!channel) {
+      return res.status(404).json({ error: 'Channel not found for handle ' + handle });
+    }
+
+    const uploadsPlaylistId = channel.contentDetails?.relatedPlaylists?.uploads;
+    if (!uploadsPlaylistId) {
+      return res
+        .status(500)
+        .json({ error: 'No uploads playlist found for this channel.' });
+    }
+
+    // Page through playlistItems until we have limit videos
+    const videos = [];
+    let nextPageToken = undefined;
+    while (videos.length < limit) {
+      const remaining = limit - videos.length;
+      const pageResp = await youtube.playlistItems.list({
+        part: ['contentDetails', 'snippet'],
+        playlistId: uploadsPlaylistId,
+        maxResults: Math.min(50, remaining),
+        pageToken: nextPageToken,
+      });
+      const items = pageResp.data.items || [];
+      for (const it of items) {
+        const vid = it.contentDetails?.videoId;
+        if (!vid) continue;
+        videos.push({
+          videoId: vid,
+          title: it.snippet?.title || '',
+          description: it.snippet?.description || '',
+          publishedAt: it.contentDetails?.videoPublishedAt || it.snippet?.publishedAt || null,
+          thumbnail:
+            it.snippet?.thumbnails?.medium?.url ||
+            it.snippet?.thumbnails?.default?.url ||
+            null,
+        });
+        if (videos.length >= limit) break;
+      }
+      nextPageToken = pageResp.data.nextPageToken;
+      if (!nextPageToken || videos.length >= limit) break;
+    }
+
+    const videoIds = videos.map((v) => v.videoId);
+    if (videoIds.length === 0) {
+      return res.status(500).json({ error: 'No videos found for this channel.' });
+    }
+
+    // Fetch statistics & duration in batches of 50
+    for (let i = 0; i < videoIds.length; i += 50) {
+      const batchIds = videoIds.slice(i, i + 50);
+      const vidsResp = await youtube.videos.list({
+        part: ['contentDetails', 'statistics', 'snippet'],
+        id: batchIds,
+        maxResults: batchIds.length,
+      });
+      const byId = new Map(
+        (vidsResp.data.items || []).map((item) => [item.id, item])
+      );
+      for (const v of videos) {
+        const full = byId.get(v.videoId);
+        if (!full) continue;
+        const stats = full.statistics || {};
+        const details = full.contentDetails || {};
+        v.view_count = parseInt(stats.viewCount || '0', 10);
+        v.like_count = parseInt(stats.likeCount || '0', 10);
+        v.comment_count = parseInt(stats.commentCount || '0', 10);
+        // ISO 8601 duration to seconds
+        const dur = details.duration || null;
+        if (dur) {
+          const match = dur.match(
+            /PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/i
+          );
+          if (match) {
+            const hours = parseInt(match[1] || '0', 10);
+            const mins = parseInt(match[2] || '0', 10);
+            const secs = parseInt(match[3] || '0', 10);
+            v.duration_seconds = hours * 3600 + mins * 60 + secs;
+          }
+        }
+        v.url = `https://www.youtube.com/watch?v=${v.videoId}`;
+      }
+    }
+
+    // Fetch transcripts (best-effort, may fail)
+    for (const v of videos) {
+      try {
+        const transcript = await YoutubeTranscript.fetchTranscript(v.videoId);
+        v.transcript = transcript
+          .map((t) => t.text)
+          .join(' ')
+          .trim();
+      } catch (err) {
+        console.warn('Transcript fetch failed for', v.videoId, err.message);
+        v.transcript = null;
+      }
+    }
+
+    const payload = {
+      channel: {
+        id: channel.id,
+        title: channel.snippet?.title || '',
+        description: channel.snippet?.description || '',
+        url: `https://www.youtube.com/channel/${channel.id}`,
+        handle,
+      },
+      fetchedAt: new Date().toISOString(),
+      videoCount: videos.length,
+      videos,
+    };
+
+    res.json(payload);
+  } catch (err) {
+    console.error('YouTube channel download failed:', err);
+    res.status(500).json({ error: err.message || 'YouTube channel download failed' });
+  }
+});
+
 // ── Sessions ─────────────────────────────────────────────────────────────────
 
-app.get('/api/sessions', async (req, res) => {
+app.get('/api/sessions', requireDb, async (req, res) => {
   try {
     const { username } = req.query;
     if (!username) return res.status(400).json({ error: 'username required' });
@@ -107,7 +287,7 @@ app.get('/api/sessions', async (req, res) => {
   }
 });
 
-app.post('/api/sessions', async (req, res) => {
+app.post('/api/sessions', requireDb, async (req, res) => {
   try {
     const { username, agent } = req.body;
     if (!username) return res.status(400).json({ error: 'username required' });
@@ -125,7 +305,7 @@ app.post('/api/sessions', async (req, res) => {
   }
 });
 
-app.delete('/api/sessions/:id', async (req, res) => {
+app.delete('/api/sessions/:id', requireDb, async (req, res) => {
   try {
     await db.collection('sessions').deleteOne({ _id: new ObjectId(req.params.id) });
     res.json({ ok: true });
@@ -134,7 +314,7 @@ app.delete('/api/sessions/:id', async (req, res) => {
   }
 });
 
-app.patch('/api/sessions/:id/title', async (req, res) => {
+app.patch('/api/sessions/:id/title', requireDb, async (req, res) => {
   try {
     const { title } = req.body;
     await db.collection('sessions').updateOne(
@@ -149,7 +329,7 @@ app.patch('/api/sessions/:id/title', async (req, res) => {
 
 // ── Messages ─────────────────────────────────────────────────────────────────
 
-app.post('/api/messages', async (req, res) => {
+app.post('/api/messages', requireDb, async (req, res) => {
   try {
     const { session_id, role, content, imageData, charts, toolCalls } = req.body;
     if (!session_id || !role || content === undefined)
@@ -174,7 +354,7 @@ app.post('/api/messages', async (req, res) => {
   }
 });
 
-app.get('/api/messages', async (req, res) => {
+app.get('/api/messages', requireDb, async (req, res) => {
   try {
     const { session_id } = req.query;
     if (!session_id) return res.status(400).json({ error: 'session_id required' });
@@ -210,11 +390,6 @@ app.get('/api/messages', async (req, res) => {
 
 const PORT = process.env.PORT || 3001;
 
-connect()
-  .then(() => {
-    app.listen(PORT, () => console.log(`Server on http://localhost:${PORT}`));
-  })
-  .catch((err) => {
-    console.error('MongoDB connection failed:', err.message);
-    process.exit(1);
-  });
+connect().then(() => {
+  app.listen(PORT, () => console.log(`Server on http://localhost:${PORT}`));
+});
